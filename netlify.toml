@@ -4,3 +4,7 @@
 
 [functions]
   node_bundler = "esbuild"
+
+# Ask waits on the Grok API. The rest of the game returns immediately.
+[functions.api]
+  timeout = 26
