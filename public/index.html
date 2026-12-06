@@ -117,6 +117,9 @@ tr.me td{background:var(--accent-soft)}
 .submitbar{position:sticky;bottom:0;bottom:env(safe-area-inset-bottom, 0px);display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 14px;margin-inline:-6px;background:var(--bar);color:var(--bar-ink);border-radius:6px}
 .submitbar .muted{color:var(--bar-muted)}
 .submitbar .btn:disabled{opacity:.6}
+.saveflag{font-size:13px;font-weight:600;color:#b6ebc6}
+.saveflag.warn{color:#ffd7a8}
+.saveflag.pending{font-weight:500;color:var(--bar-muted)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .rules{margin:0;padding-left:18px;color:var(--muted);font-size:14px;display:flex;flex-direction:column;gap:4px}
 footer.note{max-width:760px;margin:8px auto 0;text-align:center;color:var(--muted);font-size:12px;padding-inline:16px}
@@ -230,59 +233,280 @@ let hostCode = ls.get("wsii.host") || "";
 let hostAuthed = false;
 
 /* ---------- server ---------- */
-async function api(path, body){
-  const res = await fetch("/api/"+path, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body||{})});
+async function api(path, body, opts){
+  const res = await fetch("/api/"+path, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body||{}), keepalive: !!(opts && opts.keepalive)});
   const data = await res.json().catch(()=>({}));
   if (!res.ok) throw new Error(data.error || "Something went wrong. Try again.");
   return data;
 }
 // This device's own picks, kept locally too so they never flicker while the server catches up.
+// The shape stays {roundId: {songId: name}} so a browser that already has picks keeps them.
 let localPicks = {};
 try{ localPicks = JSON.parse(ls.get("wsii.picks") || "{}") || {}; }catch{ localPicks = {}; }
+let localNotes = {};
+try{ localNotes = JSON.parse(ls.get("wsii.notes") || "{}") || {}; }catch{ localNotes = {}; }
+let submittedNotes = {};
+try{ submittedNotes = JSON.parse(ls.get("wsii.submittedNotes") || "{}") || {}; }catch{ submittedNotes = {}; }
+let submitted = {};
+try{ submitted = JSON.parse(ls.get("wsii.submitted") || "{}") || {}; }catch{ submitted = {}; }
+// Per-round draft clock: {clientAt, status, floor, pause}. status is pending, saving, saved, local, or submitted.
+let draftMeta = {};
+try{ draftMeta = JSON.parse(ls.get("wsii.draftMeta") || "{}") || {}; }catch{ draftMeta = {}; }
+if (!draftMeta || typeof draftMeta !== "object" || Array.isArray(draftMeta)) draftMeta = {};
+for (const id of Object.keys(draftMeta)) if (draftMeta[id] && draftMeta[id].status === "saving") draftMeta[id].status = "pending";
+// Whose picks are in the working copy. Switching names parks the previous person's copy so it isn't uploaded as someone else.
+let picksOwner = ls.get("wsii.picksOwner") || "";
+let serverDrafts = {};
+let serverSubmittedAt = {};
+
+function persistLocal(){
+  ls.set("wsii.picks", JSON.stringify(localPicks));
+  ls.set("wsii.notes", JSON.stringify(localNotes));
+  ls.set("wsii.submitted", JSON.stringify(submitted));
+  ls.set("wsii.submittedNotes", JSON.stringify(submittedNotes));
+  ls.set("wsii.draftMeta", JSON.stringify(draftMeta));
+  if (picksOwner) ls.set("wsii.picksOwner", picksOwner);
+}
+function adoptLocalOwner(player){
+  if (!player) return;
+  if (!picksOwner){ picksOwner = player; ls.set("wsii.picksOwner", player); return; }
+  if (picksOwner === player) return;
+  ls.set("wsii.stash."+picksOwner, JSON.stringify({picks:localPicks, notes:localNotes, submitted, submittedNotes, meta:draftMeta}));
+  let stash = null;
+  try{ stash = JSON.parse(ls.get("wsii.stash."+player) || "null"); }catch{}
+  localPicks = stash?.picks || {};
+  localNotes = stash?.notes || {};
+  submitted = stash?.submitted || {};
+  submittedNotes = stash?.submittedNotes || {};
+  draftMeta = stash?.meta || {};
+  picksOwner = player;
+  persistLocal();
+}
+function myPicks(roundId){
+  const server = (guesses[roundId] && guesses[roundId][myPlayer]) || {};
+  const r = rounds.find(x=>x.id===roundId);
+  // A closed or revealed round shows the submission only. An unsent draft is ignored.
+  if (r && guessState(r)!=="open") return submitted[roundId] || server;
+  return localPicks[roundId] ? localPicks[roundId] : server;
+}
+function myNotes(roundId){
+  return localNotes[roundId] ? localNotes[roundId] : ((notes[roundId] && notes[roundId][myPlayer]) || {});
+}
+function lastSubmittedNotes(roundId){
+  return submittedNotes[roundId] || (notes[roundId] && notes[roundId][myPlayer]) || {};
+}
+const sameJSON = (a,b) => JSON.stringify(Object.entries(a||{}).sort()) === JSON.stringify(Object.entries(b||{}).sort());
+function lastSubmitted(roundId){
+  return submitted[roundId] || (guesses[roundId] && guesses[roundId][myPlayer]) || null;
+}
+function trimmedNotes(roundId){
+  return Object.fromEntries(Object.entries(myNotes(roundId)).map(([k,v])=>[k, String(v).trim()]).filter(([,v])=>v));
+}
+
+const draftTimers = {}, draftGen = {}, draftSending = {};
+function invalidateDraft(roundId){
+  draftGen[roundId] = (draftGen[roundId] || 0) + 1;
+  clearTimeout(draftTimers[roundId]);
+  delete draftTimers[roundId];
+}
+function markDraft(roundId){
+  if (!myPlayer) return;
+  const prev = draftMeta[roundId] || {};
+  let t = nowMs();
+  if (t <= (prev.floor || 0)) t = prev.floor + 1;
+  draftMeta[roundId] = { ...prev, clientAt: t, status: "pending", pause: false };
+  persistLocal();
+  scheduleDraftSave(roundId);
+}
+function scheduleDraftSave(roundId){
+  const gen = (draftGen[roundId] = (draftGen[roundId] || 0) + 1);
+  const clientAt = draftMeta[roundId]?.clientAt;
+  clearTimeout(draftTimers[roundId]);
+  draftTimers[roundId] = setTimeout(()=>{ delete draftTimers[roundId]; saveDraft(roundId, clientAt, gen); }, 350);
+}
+function flushDraftSaves(){
+  for (const roundId of Object.keys(draftTimers)){
+    clearTimeout(draftTimers[roundId]);
+    delete draftTimers[roundId];
+    saveDraft(roundId, draftMeta[roundId]?.clientAt, draftGen[roundId]);
+  }
+}
+function paintSaveFlag(){
+  const html = saveFlagHTML();
+  const cur = $("#saveflag");
+  if (!html){ if (cur) cur.remove(); return; }
+  const wrap = document.createElement("div");
+  wrap.innerHTML = html;
+  const next = wrap.firstElementChild;
+  if (!next) return;
+  if (cur) cur.replaceWith(next);
+  else { const bar = $("#submitwrap .submitbar"); if (bar) bar.appendChild(next); }
+}
+async function saveDraft(roundId, clientAt, gen){
+  if (!myPlayer || gen !== draftGen[roundId] || draftSending[roundId] === gen) return;
+  const r = rounds.find(x=>x.id===roundId);
+  if (!r || guessState(r)!=="open") return;
+  const player = myPlayer;
+  draftSending[roundId] = gen;
+  draftMeta[roundId] = { ...(draftMeta[roundId]||{}), status: "saving" };
+  persistLocal();
+  paintSaveFlag();
+  const picks = { ...(localPicks[roundId] || {}) };
+  const n = trimmedNotes(roundId);
+  try{
+    const res = await api("draft", {player, token, pin:myPin||undefined, roundId, picks, notes:n, clientAt}, {keepalive:true});
+    if (gen !== draftGen[roundId] || player !== myPlayer) return;
+    if (res.ignored && res.reason === "stale"){ refresh(); return; }
+    if (res.ignored){
+      const floor = Number(res.at) || clientAt;
+      const meta = draftMeta[roundId] || {};
+      if ((meta.clientAt || 0) > clientAt){
+        draftMeta[roundId] = { ...meta, floor, clientAt: Math.max(meta.clientAt, floor + 1), status: "pending", pause: false };
+        persistLocal();
+        scheduleDraftSave(roundId);
+      } else {
+        draftMeta[roundId] = { clientAt: floor, status: "submitted", floor };
+        persistLocal();
+      }
+    } else {
+      draftMeta[roundId] = { ...(draftMeta[roundId]||{}), clientAt: res.clientAt || clientAt, status: "saved", pause: false };
+      persistLocal();
+    }
+  }catch(e){
+    if (gen !== draftGen[roundId] || player !== myPlayer) return;
+    if (/closed|locked/i.test(e.message||"")){ refresh(); return; }
+    const pause = /times|Reload the page/.test(e.message||"");
+    draftMeta[roundId] = { ...(draftMeta[roundId]||{}), status: "local", pause };
+    persistLocal();
+    if (pause && /times/.test(e.message||"")) toast(e.message);
+  }finally{
+    if (draftSending[roundId] === gen) delete draftSending[roundId];
+  }
+  paintSaveFlag();
+}
+function sealClosed(roundId){
+  const official = (guesses[roundId] && guesses[roundId][myPlayer]) || submitted[roundId] || null;
+  const officialNotes = (notes[roundId] && notes[roundId][myPlayer]) || submittedNotes[roundId] || null;
+  const hadMeta = !!draftMeta[roundId] || !!draftTimers[roundId];
+  if (official){
+    const picksSame = !!(localPicks[roundId] && sameJSON(localPicks[roundId], official));
+    const notesSame = sameJSON(localNotes[roundId] || {}, officialNotes || {});
+    if (picksSame && notesSame && !hadMeta) return false;
+    localPicks[roundId] = { ...official };
+    localNotes[roundId] = { ...(officialNotes || {}) };
+    if (!submitted[roundId]) submitted[roundId] = { ...official };
+    delete draftMeta[roundId];
+    invalidateDraft(roundId);
+    return true;
+  }
+  if (!localPicks[roundId] && !localNotes[roundId] && !hadMeta) return false;
+  delete localPicks[roundId];
+  delete localNotes[roundId];
+  delete draftMeta[roundId];
+  invalidateDraft(roundId);
+  return true;
+}
+function reconcileProgress(){
+  if (!myPlayer) return;
+  let changed = false;
+  for (const r of rounds){
+    const id = r.id;
+    if (guessState(r)!=="open"){ if (sealClosed(id)) changed = true; continue; }
+    const localAt = Number(draftMeta[id]?.clientAt) || 0;
+    const draft = serverDrafts[id];
+    const subAt = Number(serverSubmittedAt[id]) || 0;
+    const draftAt = draft ? Number(draft.clientAt) || 0 : 0;
+    if (draft && draftAt > localAt && draftAt > subAt){
+      localPicks[id] = { ...(draft.picks || {}) };
+      localNotes[id] = { ...(draft.notes || {}) };
+      draftMeta[id] = { clientAt: draftAt, status: "saved" };
+      changed = true;
+      continue;
+    }
+    if (subAt > localAt && guesses[id] && guesses[id][myPlayer]){
+      const picks = { ...guesses[id][myPlayer] };
+      const n = { ...((notes[id] && notes[id][myPlayer]) || {}) };
+      localPicks[id] = picks;
+      localNotes[id] = n;
+      submitted[id] = { ...picks };
+      submittedNotes[id] = n;
+      draftMeta[id] = { clientAt: subAt, status: "submitted", floor: subAt };
+      changed = true;
+      continue;
+    }
+    let meta = draftMeta[id];
+    // A phone clock that was far ahead would stamp a draft the server refuses. After the
+    // page has the server's time, restamp it so the save can go through.
+    if (meta && meta.clientAt > nowMs() + 2 * 60 * 1000){
+      draftMeta[id] = { ...meta, clientAt: nowMs(), pause: false, status: "pending" };
+      meta = draftMeta[id];
+      changed = true;
+    }
+    const local = localPicks[id];
+    const last = lastSubmitted(id);
+    const notesDiffer = localNotes[id] && !sameJSON(
+      Object.fromEntries(Object.entries(localNotes[id]).map(([k,v])=>[k, String(v).trim()]).filter(([,v])=>v)),
+      lastSubmittedNotes(id) || {}
+    );
+    if (!meta && ((local && !sameJSON(local, last || {})) || notesDiffer)){
+      const t = nowMs();
+      draftMeta[id] = { clientAt: t, status: "pending" };
+      scheduleDraftSave(id);
+      changed = true;
+      continue;
+    }
+    if (meta && (meta.status==="pending" || meta.status==="local" || meta.status==="saving") && !meta.pause && !draftTimers[id]){
+      if (draft && draftAt >= localAt){ draftMeta[id] = { ...meta, status: "saved" }; changed = true; }
+      else scheduleDraftSave(id);
+    }
+  }
+  if (changed) persistLocal();
+}
 async function refresh(){
   try{
     const st = await api("state", {player:myPlayer, token});
     if (st.now) clockSkew = st.now - Date.now();
     rounds = st.rounds; guesses = st.guesses; notes = st.notes || {}; started = st.started; claimed = st.claimed; hostSet = st.hostSet;
+    serverDrafts = st.drafts || {};
+    serverSubmittedAt = st.submittedAt || {};
     // Older names were claimed before PINs existed; offer to add one. (Skip it if this device just set one and the server hasn't caught up.)
     pinSet = st.me && st.me===myPlayer ? st.pinSet : null;
     offline = false; loaded = true;
+    reconcileProgress();
   }catch{ offline = true; }
   render();
-}
-function myPicks(roundId){
-  const server = (guesses[roundId] && guesses[roundId][myPlayer]) || {};
-  return localPicks[roundId] ? localPicks[roundId] : server;
-}
-// Notes work like picks: kept locally until submitted, private until the reveal.
-let localNotes = {};
-try{ localNotes = JSON.parse(ls.get("wsii.notes") || "{}") || {}; }catch{ localNotes = {}; }
-function myNotes(roundId){
-  return localNotes[roundId] ? localNotes[roundId] : ((notes[roundId] && notes[roundId][myPlayer]) || {});
-}
-let submittedNotes = {};
-try{ submittedNotes = JSON.parse(ls.get("wsii.submittedNotes") || "{}") || {}; }catch{ submittedNotes = {}; }
-function lastSubmittedNotes(roundId){
-  return submittedNotes[roundId] || (notes[roundId] && notes[roundId][myPlayer]) || {};
-}
-// What this device last submitted per round, so the button knows whether there are unsent changes.
-let submitted = {};
-try{ submitted = JSON.parse(ls.get("wsii.submitted") || "{}") || {}; }catch{ submitted = {}; }
-const sameJSON = (a,b) => JSON.stringify(Object.entries(a||{}).sort()) === JSON.stringify(Object.entries(b||{}).sort());
-function lastSubmitted(roundId){
-  return submitted[roundId] || (guesses[roundId] && guesses[roundId][myPlayer]) || null;
 }
 let submitting = false;
 async function submitPicks(roundId){
   const picks = {...myPicks(roundId)};
-  const n = Object.fromEntries(Object.entries(myNotes(roundId)).map(([k,v])=>[k, v.trim()]).filter(([,v])=>v));
+  const n = trimmedNotes(roundId);
+  const sentAt = draftMeta[roundId]?.clientAt || nowMs();
+  invalidateDraft(roundId);
   submitting = true; renderPlay();
   try{
-    await api("guess", {player:myPlayer, token, pin:myPin||undefined, roundId, picks, notes:n});
-    submitted[roundId] = picks; ls.set("wsii.submitted", JSON.stringify(submitted));
-    submittedNotes[roundId] = n; ls.set("wsii.submittedNotes", JSON.stringify(submittedNotes));
+    const res = await api("guess", {player:myPlayer, token, pin:myPin||undefined, roundId, picks, notes:n, draftClientAt:sentAt});
+    submitted[roundId] = picks;
+    submittedNotes[roundId] = n;
+    const at = Number(res.at) || sentAt;
+    const newer = (draftMeta[roundId]?.clientAt || 0) > sentAt;
+    if (newer){
+      const meta = draftMeta[roundId];
+      draftMeta[roundId] = { ...meta, floor: at, clientAt: Math.max(meta.clientAt, at + 1), status: "pending", pause: false };
+      scheduleDraftSave(roundId);
+    } else {
+      draftMeta[roundId] = { clientAt: at, status: "submitted", floor: at };
+    }
+    persistLocal();
     toast("Guesses submitted"); nameError = ""; refresh();
-  }catch(e){ nameError = e.message; toast(e.message); refresh(); }
+  }catch(e){
+    nameError = e.message; toast(e.message);
+    if (draftMeta[roundId] && draftMeta[roundId].status!=="submitted"){
+      draftMeta[roundId].status = "pending";
+      draftMeta[roundId].pause = false;
+      scheduleDraftSave(roundId);
+    }
+    refresh();
+  }
   submitting = false; render();
 }
 
@@ -311,6 +535,11 @@ function allPlayers(){
 /* ---------- rendering ---------- */
 function render(){
   if (!ready) return;
+  if (loaded && myPlayer){
+    let sealed = false;
+    for (const r of rounds) if (guessState(r)!=="open" && sealClosed(r.id)) sealed = true;
+    if (sealed) persistLocal();
+  }
   const b = $("#banner");
   if (offline){ b.hidden=false; b.className="banner"; b.innerHTML="<strong>Can't reach the game right now.</strong> Check your connection. The page will keep trying."; }
   else b.hidden=true;
@@ -343,6 +572,7 @@ function renderPlay(){
   const players = r.players || [];
   const gs = guessState(r);
   const canGuess = !!myPlayer && gs==="open";
+  const editing = canGuess && !submitting;
   const revealed = r.status==="revealed" && r.answers;
 
   const whoami = `<label class="field" for="whoami">Who are you in the league?
@@ -392,8 +622,8 @@ function renderPlay(){
         const used = cap ? (n ? ` · used ${n} of ${cap}` : "") : (n && !mine ? " · used" : "");
         return `<option value="${esc(p)}" ${mine?"selected":""} ${full?"disabled":""}>${esc(label+used)}</option>`;
       }).join("");
-      right = `<select id="pick-${esc(s.id)}" data-song="${esc(s.id)}" aria-label="Who submitted ${esc(s.title)}" ${canGuess?"":"disabled"}><option value="">Who submitted this?</option>${opts}</select>`;
-      if (canGuess) extra = `<input type="text" class="note" data-note="${esc(s.id)}" maxlength="200" value="${esc(myNotesNow[s.id]||"")}" placeholder="Add a note (optional, hidden until the reveal)" aria-label="Note about ${esc(s.title)}">`;
+      right = `<select id="pick-${esc(s.id)}" data-song="${esc(s.id)}" aria-label="Who submitted ${esc(s.title)}" ${editing?"":"disabled"}><option value="">Who submitted this?</option>${opts}</select>`;
+      if (canGuess) extra = `<input type="text" class="note" data-note="${esc(s.id)}" maxlength="200" value="${esc(myNotesNow[s.id]||"")}" placeholder="Add a note (optional, hidden until the reveal)" aria-label="Note about ${esc(s.title)}" ${editing?"":"disabled"}>`;
     }
     return `<li><span class="n">${String(i+1).padStart(2,"0")}</span><div class="song"><div class="t">${esc(s.title)}</div><div class="a">${esc(s.artist)}</div></div>${right}${extra}</li>`;
   }).join("");
@@ -443,6 +673,14 @@ function renderPlay(){
   </div>`;
 }
 
+function saveFlagHTML(){
+  if (!myPlayer) return "";
+  const st = draftMeta[currentRoundId]?.status;
+  if (st==="saving" || st==="pending") return `<span class="saveflag pending" id="saveflag" role="status" data-save="saving">Saving…</span>`;
+  if (st==="local") return `<span class="saveflag warn" id="saveflag" role="status" data-save="local" title="The game couldn't be reached, so these picks are only in this browser until it can save.">Saved on this device only</span>`;
+  if (st==="saved") return `<span class="saveflag" id="saveflag" role="status" data-save="saved">Saved, not submitted</span>`;
+  return "";
+}
 function submitBar(r, picks){
   const done = Object.keys(picks).length, total = r.songs.length;
   const last = lastSubmitted(r.id);
@@ -452,18 +690,22 @@ function submitBar(r, picks){
     return `<div class="submitbar"><button class="btn primary" id="submit-picks" disabled>Guessing closed</button><span class="muted">${esc(status)}</span></div>
     <p class="muted" style="margin:0">Guesses stay hidden from everyone until the reveal.</p>`;
   }
-  const dirty = !last || !sameJSON(last, picks) || !sameJSON(lastSubmittedNotes(r.id), Object.fromEntries(Object.entries(myNotes(r.id)).map(([k,v])=>[k,v.trim()]).filter(([,v])=>v)));
+  const dirty = !last || !sameJSON(last, picks) || !sameJSON(lastSubmittedNotes(r.id), trimmedNotes(r.id));
   let status, label;
   if (!myPlayer){ status = "Pick your name to start guessing."; label = "Submit my guesses"; }
-  else if (!last){ status = done===total ? "All songs guessed. Submit when you're happy." : `${total-done} ${total-done===1?"song":"songs"} left to guess. You can submit now and finish later.`; label = done===total ? "Submit my guesses" : `Submit ${done} of ${total} guesses`; }
-  else if (dirty){ status = "You have changes that aren't submitted yet."; label = "Submit changes"; }
+  else if (!last){
+    status = done===total ? "All songs guessed. Press Submit so they count." : done ? `${total-done} ${total-done===1?"song":"songs"} left. Press Submit when you want them to count.` : "Guess each song. Your picks save as you go.";
+    label = done===total ? "Submit my guesses" : `Submit ${done} of ${total} guesses`;
+  }
+  else if (dirty){ status = "Press Submit changes so they count."; label = "Submit changes"; }
   else { status = `✓ Submitted ${Object.keys(last).length} of ${total}. You can change and resubmit until the reveal.`; label = "Submitted"; }
   const disabled = !myPlayer || !done || !dirty || submitting;
   return `<div class="submitbar">
     <button class="btn primary" id="submit-picks" ${disabled?"disabled":""}>${submitting?"Submitting…":esc(label)}</button>
     <span class="muted">${esc(status)}</span>
+    ${saveFlagHTML()}
   </div>
-  <p class="muted" style="margin:0">Guesses stay hidden from everyone until the reveal. Mark your own song as “That's mine” so it isn't counted.</p>`;
+  <p class="muted" style="margin:0">Your picks save as you go, so you can finish later or on another phone or computer. They count only after you press Submit, and they stay hidden until the reveal. Mark your own song as “That's mine” so it isn't counted.</p>`;
 }
 
 // "Greg leads with 3 points", or a tie: "Greg and Lee are tied for first with 3 points".
@@ -803,9 +1045,10 @@ document.addEventListener("click", async e=>{
 });
 document.addEventListener("input", e=>{
   if (e.target.dataset.note){
+    if (!myPlayer || submitting) return;
     const n = localNotes[currentRoundId] ||= {...myNotes(currentRoundId)};
     n[e.target.dataset.note] = e.target.value;
-    ls.set("wsii.notes", JSON.stringify(localNotes));
+    markDraft(currentRoundId);
     const r = rounds.find(x=>x.id===currentRoundId), w = $("#submitwrap");
     if (r && w) w.innerHTML = submitBar(r, myPicks(currentRoundId));
     return;
@@ -829,9 +1072,10 @@ document.addEventListener("change", async e=>{
     return;
   }
   if (t.dataset.song){
+    if (!myPlayer || submitting) return;
     const p = localPicks[currentRoundId] ||= {...myPicks(currentRoundId)};
     if (t.value) p[t.dataset.song] = t.value; else delete p[t.dataset.song];
-    ls.set("wsii.picks", JSON.stringify(localPicks));
+    markDraft(currentRoundId);
     renderPlay(); return;
   }
   if (t.dataset.ans){ revealDraft[t.dataset.ans] = t.value; }
@@ -854,6 +1098,7 @@ async function pinSubmit(){
     const fresh = name!==myPlayer;
     nameError = ""; pendingName = ""; myPlayer = name; myPin = pin;
     ls.set("wsii.player", name); ls.set("wsii.pin", pin); ls.set("wsii.pinset", name);
+    adoptLocalOwner(name);
     toast(fresh ? `You're playing as ${name}` : "PIN saved"); await refresh();
   }catch(err){ nameError = err.message; render(); }
 }
@@ -898,11 +1143,13 @@ async function hostReveal(){
 })();
 ready = true; render();
 (async ()=>{
+  if (myPlayer) adoptLocalOwner(myPlayer);
   if (hostCode){ try{ await api("host/login", {code:hostCode}); hostAuthed = true; }catch{ hostCode=""; ls.set("wsii.host", null); } }
   await refresh();
   // skip background refreshes while someone has a dropdown open, so it doesn't snap shut
   setInterval(()=>{ const a=document.activeElement; if (!document.hidden && !submitting && !(a && /^(SELECT|INPUT|TEXTAREA)$/.test(a.tagName))) refresh(); }, 20000);
-  document.addEventListener("visibilitychange", ()=>{ if (!document.hidden) refresh(); });
+  document.addEventListener("visibilitychange", ()=>{ if (document.hidden) flushDraftSaves(); else refresh(); });
+  window.addEventListener("pagehide", flushDraftSaves);
   // Lock the ballot the moment a deadline passes, without waiting for the next refresh.
   let lastStates = "";
   setInterval(()=>{ const sig = rounds.map(r=>r.id+":"+guessState(r)).join(","); if (sig!==lastStates){ const first = !lastStates; lastStates = sig; if (!first) render(); } }, 5000);

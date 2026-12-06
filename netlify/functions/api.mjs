@@ -5,13 +5,17 @@ import imports from "./imports.mjs";
 
 // Keys in the "game" store:
 //   rounds/<roundId>                 round (answers only present once revealed)
-//   guesses/<roundId>/<player>       one player's picks for one round
+//   guesses/<roundId>/<player>       one player's submitted picks for one round
+//   drafts/<roundId>/<player>        in-progress picks that are NOT a submission (no score, no webhook)
 //   claims/<player>                  {player, tokenHashes[], pinHash?, fails, failAt}: devices that own a player name, and its PIN
 //   meta/host                        hash of the host code
 //   meta/seeded                      set once the bundled seed has been loaded
 //   meta/imported/<roundId>          set once a round from imports.mjs has been added (so deleting it sticks)
 
-const store = () => getStore({ name: "game", consistency: "strong" });
+// Tests swap this for an in-memory store. The live site always uses Netlify Blobs.
+let storeImpl = () => getStore({ name: "game", consistency: "strong" });
+const store = () => storeImpl();
+export function __setStoreForTests(fn) { storeImpl = fn; }
 // Player names can hold any character, so keys use a short hash of the name instead.
 const enc = s => createHash("sha256").update(String(s)).digest("hex").slice(0, 24);
 const hash = s => createHash("sha256").update(String(s)).digest("hex");
@@ -132,6 +136,45 @@ async function isHost(s, code) {
   return !!meta && meta.codeHash === hash(code);
 }
 
+// Shared by a real submission and a draft, so a saved draft can't hold picks Submit would reject.
+function cleanGuess(round, picks, notes) {
+  const songIds = new Set((round.songs || []).map(x => x.id));
+  const players = round.players || [];
+  const clean = {};
+  for (const [k, v] of Object.entries(picks || {})) if (songIds.has(k) && players.includes(v)) clean[k] = v;
+  if (round.perPlayer) {
+    const counts = {};
+    for (const v of Object.values(clean)) counts[v] = (counts[v] || 0) + 1;
+    const over = Object.keys(counts).find(p => counts[p] > round.perPlayer);
+    if (over) {
+      const n = counts[over], cap = round.perPlayer;
+      return { error: `You picked ${over} ${n} times. Each name can be picked at most ${cap} ${cap === 1 ? "time" : "times"} this round.` };
+    }
+  }
+  const cleanNotes = {};
+  for (const [k, v] of Object.entries(notes || {})) {
+    const t = String(v || "").trim().slice(0, 200);
+    if (songIds.has(k) && t) cleanNotes[k] = t;
+  }
+  return { picks: clean, notes: cleanNotes };
+}
+
+function closedMessage(round, why) {
+  if (why === "revealed") return "Guessing is closed for this round.";
+  if (why === "closed") return "The host closed guessing for this round. Guesses are locked until the reveal.";
+  if (why === "deadline") return `Guessing closed ${deadlineText(round.guessDeadline)}. Guesses are locked until the reveal.`;
+  return null;
+}
+
+const draftKeyOf = (roundId, player) => `drafts/${roundId}/${enc(player)}`;
+
+// Drop in-progress drafts once guessing is shut. Submitted guesses are left alone.
+async function discardClosedDrafts(s, round) {
+  if (!round || !closedReason(round)) return;
+  const { blobs } = await s.list({ prefix: `drafts/${round.id}/` });
+  await Promise.all(blobs.map(b => s.delete(b.key)));
+}
+
 function cleanRound(r) {
   const players = [...new Set((r.players || []).map(p => String(p).trim()).filter(Boolean))];
   const songs = (r.songs || []).map(x => ({ id: String(x.id || randomBytes(4).toString("hex")), title: String(x.title || "").trim(), artist: String(x.artist || "").trim() }))
@@ -207,18 +250,32 @@ async function handle(req, context) {
     const byRound = {};
     const notes = {};
     const started = {};
+    const submittedAt = {};
     for (const [, g] of guesses) {
       const roundId = g.roundId;
       const round = rounds.find(r => r.id === roundId);
       if (!round) continue;
       if (Object.keys(g.picks || {}).length) started[roundId] = (started[roundId] || 0) + 1;
+      if (g.player === me && g.at) submittedAt[roundId] = g.at;
       if (round.status === "revealed" || g.player === me) {
         (byRound[roundId] ||= {})[g.player] = g.picks || {};
         if (g.notes && Object.keys(g.notes).length) (notes[roundId] ||= {})[g.player] = g.notes;
       }
     }
+    // Drafts are private to the signed-in player, and only while guessing is still open.
+    // A draft older than that player's submission is leftover and gets dropped.
+    const drafts = {};
+    for (const [key, d] of await listJSON(s, "drafts/")) {
+      if (!d || !d.player || !d.roundId) { await s.delete(key); continue; }
+      const round = rounds.find(r => r.id === d.roundId);
+      if (!round || closedReason(round)) { await s.delete(key); continue; }
+      if (!me || d.player !== me) continue;
+      const clientAt = Number(d.clientAt) || 0;
+      if (submittedAt[d.roundId] && clientAt <= submittedAt[d.roundId]) { await s.delete(key); continue; }
+      drafts[d.roundId] = { picks: d.picks || {}, notes: d.notes || {}, clientAt, at: d.at || 0 };
+    }
     const hostSet = !!(await s.get("meta/host"));
-    return json({ rounds, guesses: byRound, notes, started, claimed: claims, me, pinSet: me ? !!myClaim.pinHash : null, hostSet, now: Date.now() });
+    return json({ rounds, guesses: byRound, notes, started, claimed: claims, me, pinSet: me ? !!myClaim.pinHash : null, hostSet, now: Date.now(), drafts, submittedAt });
   }
 
   // A device claims a player name: new names set a PIN, and other devices join with that PIN.
@@ -235,29 +292,55 @@ async function handle(req, context) {
     const round = await s.get("rounds/" + roundId, { type: "json" });
     if (!round) return fail("That round no longer exists.", 404);
     const why = closedReason(round);
-    if (why === "revealed") return fail("Guessing is closed for this round.", 409);
-    if (why === "closed") return fail("The host closed guessing for this round. Guesses are locked until the reveal.", 409);
-    if (why === "deadline") return fail(`Guessing closed ${deadlineText(round.guessDeadline)}. Guesses are locked until the reveal.`, 409);
-    const songIds = new Set(round.songs.map(x => x.id));
-    const clean = {};
-    for (const [k, v] of Object.entries(picks || {})) if (songIds.has(k) && round.players.includes(v)) clean[k] = v;
-    if (round.perPlayer) {
-      const counts = {};
-      for (const v of Object.values(clean)) counts[v] = (counts[v] || 0) + 1;
-      const over = Object.keys(counts).find(p => counts[p] > round.perPlayer);
-      if (over) return fail(`You picked ${over} ${counts[over]} times. Each name can be picked at most ${round.perPlayer} ${round.perPlayer === 1 ? "time" : "times"} this round.`);
+    if (why) {
+      await s.delete(draftKeyOf(roundId, player));
+      return fail(closedMessage(round, why), 409);
     }
-    // Optional note per pick, private until the round is revealed (same as picks).
-    const cleanNotes = {};
-    for (const [k, v] of Object.entries(body.notes || {})) { const t = String(v || "").trim().slice(0, 200); if (songIds.has(k) && t) cleanNotes[k] = t; }
+    const cleaned = cleanGuess(round, picks, body.notes);
+    if (cleaned.error) return fail(cleaned.error);
     const guessKey = `guesses/${roundId}/${enc(player)}`;
     let firstSubmit = true;
     if (process.env.GUESS_WEBHOOK_URL && process.env.GUESS_WEBHOOK_AUTH) {
       try { firstSubmit = !(await s.get(guessKey, { type: "json" })); } catch {}
     }
-    await s.setJSON(guessKey, { player, roundId, picks: clean, notes: cleanNotes, at: Date.now() });
-    await notifyGuessSubmitted({ req, context, s, round, player, songsGuessed: Object.keys(clean).length, firstSubmit });
-    return json({ ok: true });
+    // at is at least the draft's clock, so a draft save that left the browser before
+    // Submit can't land afterwards and look newer than the submission.
+    const requestedAt = Number(body.draftClientAt);
+    const at = Math.max(Date.now(), Math.min(Number.isFinite(requestedAt) ? requestedAt : 0, Date.now() + 5 * 60 * 1000));
+    await s.setJSON(guessKey, { player, roundId, picks: cleaned.picks, notes: cleaned.notes, at });
+    await s.delete(draftKeyOf(roundId, player));
+    await notifyGuessSubmitted({ req, context, s, round, player, songsGuessed: Object.keys(cleaned.picks).length, firstSubmit });
+    return json({ ok: true, at });
+  }
+
+  // Save in-progress picks. Not a submission: nothing is scored, the host's submitted
+  // count doesn't move, and the guess webhook is not called.
+  if (route === "draft" && req.method === "POST") {
+    const { player, token, roundId } = body;
+    const err = await claimName(s, player, token, body.pin);
+    if (err) return fail(err[0], err[1] === 400 ? 400 : 403);
+    const round = await s.get("rounds/" + roundId, { type: "json" });
+    if (!round) return fail("That round no longer exists.", 404);
+    const why = closedReason(round);
+    const key = draftKeyOf(roundId, player);
+    if (why) {
+      await s.delete(key);
+      return fail(closedMessage(round, why), 409);
+    }
+    const clientAt = Number(body.clientAt);
+    const now = Date.now();
+    if (!Number.isFinite(clientAt) || clientAt < Date.UTC(2000, 0, 1) || clientAt > now + 5 * 60 * 1000) {
+      return fail("Couldn't save that draft. Reload the page and try again.");
+    }
+    const cleaned = cleanGuess(round, body.picks, body.notes);
+    if (cleaned.error) return fail(cleaned.error);
+    const guess = await s.get(`guesses/${roundId}/${enc(player)}`, { type: "json" });
+    const existing = await s.get(key, { type: "json" });
+    if (existing && Number(existing.clientAt) > clientAt) return json({ ok: true, ignored: true, reason: "stale", at: existing.at });
+    if (guess && clientAt <= Number(guess.at || 0)) return json({ ok: true, ignored: true, reason: "submitted", at: guess.at || 0 });
+    const at = Date.now();
+    await s.setJSON(key, { player, roundId, picks: cleaned.picks, notes: cleaned.notes, at, clientAt });
+    return json({ ok: true, at, clientAt });
   }
 
   // Host: the first code entered becomes the host code.
@@ -282,6 +365,7 @@ async function handle(req, context) {
     if (prev && !("guessDeadline" in raw)) r.guessDeadline = prev.guessDeadline || null;
     if (prev && !("closedAt" in raw)) r.closedAt = prev.closedAt || null;
     await s.setJSON("rounds/" + r.id, r);
+    await discardClosedDrafts(s, r);
     return json({ ok: true, round: roundView(r) });
   }
   // Set or move a round's guessing deadline, or close/reopen guessing by hand, without resending the round.
@@ -299,13 +383,15 @@ async function handle(req, context) {
     }
     if ("closed" in body) next.closedAt = body.closed ? (round.closedAt || new Date().toISOString()) : null;
     await s.setJSON("rounds/" + round.id, next);
+    await discardClosedDrafts(s, next);
     return json({ ok: true, round: roundView(next) });
   }
   if (route === "host/delete" && req.method === "POST") {
     const id = String(body.id || "");
     await s.delete("rounds/" + id);
     const { blobs } = await s.list({ prefix: `guesses/${id}/` });
-    await Promise.all(blobs.map(b => s.delete(b.key)));
+    const drafts = await s.list({ prefix: `drafts/${id}/` });
+    await Promise.all([...blobs, ...drafts.blobs].map(b => s.delete(b.key)));
     return json({ ok: true });
   }
   // Reads a Spotify playlist's tracks from its public embed page, so the host only has to paste the link.
