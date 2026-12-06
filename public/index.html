@@ -122,10 +122,22 @@ tr.me td{background:var(--accent-soft)}
 .saveflag.pending{font-weight:500;color:var(--bar-muted)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .rules{margin:0;padding-left:18px;color:var(--muted);font-size:14px;display:flex;flex-direction:column;gap:4px}
+.asklog{display:flex;flex-direction:column;gap:10px;max-height:min(52vh,480px);overflow:auto}
+.bubble{border-radius:6px;padding:10px 12px;max-width:92%;white-space:pre-wrap;overflow-wrap:anywhere}
+.bubble.user{align-self:flex-end;background:var(--accent-soft)}
+.bubble.bot{align-self:flex-start;background:var(--bg);border:1px solid var(--line)}
+.askbar{display:flex;gap:8px;align-items:center}
+.askbar input{flex:1;min-width:0}
+.tone{display:flex;gap:4px;background:var(--bg);padding:3px;border-radius:6px;flex:none}
+.tone button{border:0;background:transparent;font:500 13px var(--f-body);padding:6px 10px;border-radius:4px;cursor:pointer;color:var(--muted)}
+.tone button[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink)}
+#view-ask .empty{padding:4px 0 8px}
+#view-ask .empty h2{font-size:20px}
 footer.note{max-width:760px;margin:8px auto 0;text-align:center;color:var(--muted);font-size:12px;padding-inline:16px}
 @media (max-width:560px){
   .grid2{grid-template-columns:1fr}
   .card{padding:18px}
+  nav.tabs button{font-size:13px;padding:9px 4px}
   .appbar .tagline{display:none}
   .ballot li{grid-template-columns:22px minmax(0,1fr)}
   .ballot li > select, .ballot li > .verdict{grid-column:2;justify-self:start;align-items:flex-start;text-align:left}
@@ -148,10 +160,12 @@ footer.note{max-width:760px;margin:8px auto 0;text-align:center;color:var(--mute
   <nav class="tabs" role="tablist">
     <button role="tab" id="tab-play" data-view="play" aria-selected="true">Play</button>
     <button role="tab" id="tab-board" data-view="leaderboard" aria-selected="false">Leaderboard</button>
+    <button role="tab" id="tab-ask" data-view="ask" aria-selected="false">Ask</button>
     <button role="tab" id="tab-host" data-view="host" aria-selected="false">Host</button>
   </nav>
   <main id="view-play"></main>
   <main id="view-leaderboard" hidden></main>
+  <main id="view-ask" hidden></main>
   <main id="view-host" hidden></main>
 </div>
 <footer class="note">An unofficial fan-made companion game. Not affiliated with Music League.</footer>
@@ -545,7 +559,8 @@ function render(){
   else b.hidden=true;
 
   document.querySelectorAll("nav.tabs button").forEach(t=>t.setAttribute("aria-selected", String(t.dataset.view===view)));
-  for (const v of ["play","leaderboard","host"]) $("#view-"+v).hidden = v!==view;
+  for (const v of ["play","leaderboard","ask","host"]) $("#view-"+v).hidden = v!==view;
+  if (view==="ask") ensureAsk();
   renderPlay(); renderBoard();
   const host = $("#view-host");
   if (!host.contains(document.activeElement) || document.activeElement===document.body) renderHost();
@@ -871,11 +886,11 @@ async function importAnswers(files){
     const head = (parseCSV(text.split(/\r?\n/)[0])[0]||[]).map(h=>h.toLowerCase());
     if (head.includes("submitter id")) ex.subs = csvObjects(text);
     else if (head.includes("playlist url")) ex.rounds = csvObjects(text);
-    else if (head.includes("voter id")) continue;
+    else if (head.includes("voter id") || head.includes("points assigned")) ex.votes = csvObjects(text);
     else if (head.includes("name")) ex.comps = competitorsFromCSV(text);
   }
   const {subs, comps, rounds: mlRounds} = ex;
-  if (!subs && !comps){ toast("Pick submissions.csv and competitors.csv from the Music League export."); return; }
+  if (!subs && !comps){ toast(ex.votes ? "Got votes.csv. Also pick submissions.csv and competitors.csv." : "Pick submissions.csv and competitors.csv from the Music League export."); return; }
   if (!subs){ toast("Got competitors.csv. Now pick submissions.csv."); return; }
   if (!comps){ toast("Got submissions.csv. Now pick competitors.csv."); return; }
   const nameById = Object.fromEntries(comps.map(c=>[c.id, c.name]));
@@ -901,7 +916,8 @@ async function importAnswers(files){
     if (who){ revealDraft[s.id] = who; filled++; }
   }
   renderHost();
-  toast(filled===r.songs.length ? `Filled all ${filled} songs. Check them, then press Reveal.` : `Filled ${filled} of ${r.songs.length} songs. Pick the rest by hand.`);
+  const voteNote = ex.votes ? " votes.csv is in, so Reveal also saves Music League points." : "";
+  toast((filled===r.songs.length ? `Filled all ${filled} songs. Check them, then press Reveal.` : `Filled ${filled} of ${r.songs.length} songs. Pick the rest by hand.`) + voteNote);
 }
 function parseSongs(text){
   return text.split(/\n/).map(l=>l.trim()).filter(Boolean).map(l=>{
@@ -978,7 +994,7 @@ function renderHost(){
       <p class="muted" style="margin:0">Answers stay on your screen until you press reveal, so nobody can peek.</p></div>
       <ol class="ballot">${r.songs.map((s,i)=>`<li><span class="n">${String(i+1).padStart(2,"0")}</span><div class="song"><div class="t">${esc(s.title)}</div><div class="a">${esc(s.artist)}</div></div>
         <select data-ans="${esc(s.id)}" id="ans-${esc(s.id)}" aria-label="Submitter of ${esc(s.title)}"><option value="">Submitter</option>${players.map(p=>`<option value="${esc(p)}" ${src[s.id]===p?"selected":""}>${esc(p)}</option>`).join("")}</select></li>`).join("")}</ol>
-      <label class="field" for="h-export">Fill these in from a Music League export <span class="hint">Pick submissions.csv, then competitors.csv (one at a time is fine)</span><input type="file" id="h-export" accept=".csv,text/csv" multiple></label>
+      <label class="field" for="h-export">Fill these in from a Music League export <span class="hint">Pick submissions.csv and competitors.csv. Add votes.csv from the same export to save the Music League points. One at a time is fine.</span><input type="file" id="h-export" accept=".csv,text/csv" multiple></label>
       <div class="row">
         <button class="btn primary" id="h-reveal">${r.status==="revealed"?"Update answers":"Reveal and score"}</button>
         ${r.status==="revealed"?`<button class="btn" id="h-reopen">Reopen guessing</button>`:""}
@@ -998,6 +1014,7 @@ async function hostCall(path, body){ return api("host/"+path, {code:hostCode, ..
 
 document.addEventListener("submit", async e=>{
   if (e.target.id==="pinform"){ e.preventDefault(); return pinSubmit(); }
+  if (e.target.id==="ask-form"){ e.preventDefault(); return askSend(); }
   if (e.target.id!=="hostlogin") return;
   e.preventDefault();
   const code = $("#h-code").value;
@@ -1009,7 +1026,13 @@ document.addEventListener("submit", async e=>{
 });
 document.addEventListener("click", async e=>{
   const tab = e.target.closest("nav.tabs button");
-  if (tab){ view = tab.dataset.view; try{ history.replaceState(null,"","#"+view);}catch{} render(); return; }
+  if (tab){ view = tab.dataset.view; try{ history.replaceState(null,"","#"+view);}catch{} render(); if (view==="ask") loadAskStatus(); return; }
+  if (e.target.id==="tone-clean" || e.target.id==="tone-unhinged"){
+    askTone = e.target.id==="tone-clean" ? "clean" : "unhinged";
+    ls.set("wsii.askTone", askTone);
+    paintAsk();
+    return;
+  }
   if (e.target.id==="submit-picks") return submitPicks(currentRoundId);
   if (e.target.id==="pin-cancel"){ if (pendingName) pendingName=""; else pinLater=true; nameError=""; render(); return; }
   if (e.target.id==="h-save") return hostSave();
@@ -1132,20 +1155,130 @@ async function hostReveal(){
   const answers = {...(r.status==="revealed"&&r.answers?r.answers:{}), ...revealDraft};
   const missing = r.songs.filter(s=>!answers[s.id]).length;
   if (missing){ toast(`Pick a submitter for ${missing} more ${missing===1?"song":"songs"}.`); return; }
-  try{ await hostCall("round", {round:{...r, answers, status:"revealed"}}); revealDraft={}; toast("Revealed. Scores are in."); currentRoundId=r.id; boardRoundId=null; await refresh(); renderHost(); }
-  catch(err){ toast(err.message); }
+  const ex = importAnswers.files || {};
+  const mlExport = ex.votes && ex.subs ? { submissions: ex.subs, votes: ex.votes, competitors: ex.comps || [], rounds: ex.rounds || [] } : null;
+  try{
+    const res = await hostCall("round", {round:{...r, answers, status:"revealed"}, ...(mlExport ? {mlExport} : {})});
+    revealDraft={};
+    const points = !mlExport ? "" : res.mlSongs ? ` Music League points saved for ${res.mlSongs} ${res.mlSongs===1?"song":"songs"}.` : " Couldn't match Music League points to these songs.";
+    toast("Revealed. Scores are in." + points);
+    currentRoundId=r.id; boardRoundId=null; await refresh(); renderHost();
+  }catch(err){ toast(err.message); }
+}
+
+/* ---------- Ask ---------- */
+let askTone = ls.get("wsii.askTone")==="clean" ? "clean" : "unhinged";
+let askMessages = [];
+let askConfigured = null, askRemaining = null, askLimit = null, askNeedsName = false, askBusy = false, askBanner = "";
+function ensureAsk(){
+  const el = $("#view-ask");
+  if (!el || el.dataset.ready) return;
+  el.dataset.ready = "1";
+  el.innerHTML = `<div class="card" id="ask-card">
+    <div class="row" style="justify-content:space-between;align-items:flex-start">
+      <div class="roundhead"><span class="eyebrow">Season heckler</span><h2>Ask</h2></div>
+      <div class="tone" role="group" aria-label="Language">
+        <button type="button" id="tone-clean" aria-pressed="false">Clean</button>
+        <button type="button" id="tone-unhinged" aria-pressed="true">Unhinged</button>
+      </div>
+    </div>
+    <p class="muted" id="ask-blurb" style="margin:0">Same roast either way. Unhinged swears. It only knows rounds the host has already revealed.</p>
+    <div id="ask-status"><p class="muted" style="margin:0">Loading…</p></div>
+    <div class="asklog" id="ask-log" aria-live="polite" hidden></div>
+    <form id="ask-form" class="askbar" hidden>
+      <input type="text" id="ask-input" maxlength="500" placeholder="Who had the worst taste this season?" autocomplete="off" aria-label="Question">
+      <button class="btn primary" id="ask-send" type="submit">Ask</button>
+    </form>
+    <p class="muted" id="ask-left" style="margin:0"></p>
+  </div>`;
+}
+function paintAsk(){
+  ensureAsk();
+  const clean = askTone==="clean";
+  const toneClean = $("#tone-clean"), toneWild = $("#tone-unhinged");
+  if (toneClean) toneClean.setAttribute("aria-pressed", String(clean));
+  if (toneWild) toneWild.setAttribute("aria-pressed", String(!clean));
+  const status = $("#ask-status"), form = $("#ask-form");
+  let note = "", showForm = false;
+  if (askConfigured===false){
+    note = `<div class="empty" id="ask-setup"><h2>Ask isn't set up yet</h2><p>This league hasn't added an AI key, so there's nobody to talk to. Nothing's broken. Play and the leaderboard work as usual.</p></div>`;
+  } else if (askNeedsName){
+    note = `<div class="empty" id="ask-signin"><h2>Sign in first</h2><p>Pick your name on the Play tab and enter your PIN. Ask uses the same sign-in.</p></div>`;
+  } else if (askConfigured===null){
+    note = `<p class="muted" style="margin:0">Loading…</p>`;
+  } else {
+    showForm = true;
+    if (askBanner) note = `<p class="banner" role="alert">${esc(askBanner)}</p>`;
+  }
+  if (status) status.innerHTML = note;
+  if (form) form.hidden = !showForm;
+  const log = $("#ask-log");
+  if (log){
+    const bubbles = askMessages.map(m=>`<div class="bubble ${m.role==="user"?"user":"bot"}">${esc(m.text)}</div>`).join("");
+    log.innerHTML = (bubbles || "") + (askBusy ? `<div class="bubble bot">…</div>` : "");
+    log.hidden = !log.innerHTML.trim();
+  }
+  const left = $("#ask-left");
+  if (left) left.textContent = showForm && askLimit!=null ? `${askRemaining} ${askRemaining===1?"question":"questions"} left today` : "";
+  const send = $("#ask-send"), input = $("#ask-input");
+  if (send) send.disabled = !!askBusy;
+  if (input) input.disabled = !!askBusy;
+}
+async function loadAskStatus(){
+  ensureAsk();
+  paintAsk();
+  try{
+    const data = await api("ask", {player:myPlayer, token, pin:myPin||undefined});
+    askConfigured = !!data.configured;
+    askNeedsName = false;
+    askBanner = "";
+    askRemaining = data.remaining ?? null;
+    askLimit = data.limit ?? null;
+  }catch(err){
+    const signedOut = !myPlayer || /Play tab|PIN|name/i.test(err.message);
+    if (signedOut){ askNeedsName = true; askConfigured = true; askBanner = ""; }
+    else { askNeedsName = false; askConfigured = true; askBanner = err.message; }
+  }
+  paintAsk();
+}
+async function askSend(){
+  const input = $("#ask-input");
+  const text = (input?.value||"").trim();
+  if (!text || askBusy || askConfigured!==true || askNeedsName) return;
+  askMessages.push({role:"user", text});
+  if (input) input.value = "";
+  askBusy = true;
+  askBanner = "";
+  paintAsk();
+  const history = askMessages.slice(0,-1).slice(-8).map(m=>({role:m.role==="user"?"user":"assistant", content:m.text}));
+  try{
+    const data = await api("ask", {player:myPlayer, token, pin:myPin||undefined, message:text, tone:askTone, history});
+    if (!data.configured) askConfigured = false;
+    else {
+      askMessages.push({role:"assistant", text:data.reply || "No answer came back."});
+      askRemaining = data.remaining;
+      askLimit = data.limit;
+    }
+  }catch(err){
+    askMessages.push({role:"assistant", text:err.message});
+  }
+  askBusy = false;
+  paintAsk();
+  const log = $("#ask-log");
+  if (log) log.scrollTop = log.scrollHeight;
 }
 
 /* ---------- boot ---------- */
 (function initView(){
   const h = (location.hash||"").slice(1);
-  if (["play","leaderboard","host"].includes(h)) view = h;
+  if (["play","leaderboard","host","ask"].includes(h)) view = h;
 })();
 ready = true; render();
 (async ()=>{
   if (myPlayer) adoptLocalOwner(myPlayer);
   if (hostCode){ try{ await api("host/login", {code:hostCode}); hostAuthed = true; }catch{ hostCode=""; ls.set("wsii.host", null); } }
   await refresh();
+  if (view==="ask") loadAskStatus();
   // skip background refreshes while someone has a dropdown open, so it doesn't snap shut
   setInterval(()=>{ const a=document.activeElement; if (!document.hidden && !submitting && !(a && /^(SELECT|INPUT|TEXTAREA)$/.test(a.tagName))) refresh(); }, 20000);
   document.addEventListener("visibilitychange", ()=>{ if (document.hidden) flushDraftSaves(); else refresh(); });

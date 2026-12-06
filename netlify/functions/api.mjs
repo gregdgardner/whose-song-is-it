@@ -2,11 +2,15 @@ import { getStore } from "@netlify/blobs";
 import { createHash, randomBytes } from "node:crypto";
 import seed from "./seed.mjs";
 import imports from "./imports.mjs";
+import { handleAsk } from "./ask.mjs";
+import { mlFromExport } from "./ml-votes.mjs";
 
 // Keys in the "game" store:
 //   rounds/<roundId>                 round (answers only present once revealed)
 //   guesses/<roundId>/<player>       one player's submitted picks for one round
 //   drafts/<roundId>/<player>        in-progress picks that are NOT a submission (no score, no webhook)
+//   ml/<roundId>                     Music League points per song, only kept while the round is revealed
+//   ask-usage/<player>/<date>        how many Ask questions that player has used today (Pacific)
 //   claims/<player>                  {player, tokenHashes[], pinHash?, fails, failAt}: devices that own a player name, and its PIN
 //   meta/host                        hash of the host code
 //   meta/seeded                      set once the bundled seed has been loaded
@@ -343,6 +347,11 @@ async function handle(req, context) {
     return json({ ok: true, at, clientAt });
   }
 
+  // Ask. Signed-in players only. The model never receives unrevealed submitters, votes, or guesses.
+  if (route === "ask" && req.method === "POST") {
+    return handleAsk({ s, body, ownsName, enc, listJSON, json, fail, fetchImpl: globalThis.fetch });
+  }
+
   // Host: the first code entered becomes the host code.
   if (route === "host/login" && req.method === "POST") {
     const code = String(body.code || "");
@@ -366,7 +375,25 @@ async function handle(req, context) {
     if (prev && !("closedAt" in raw)) r.closedAt = prev.closedAt || null;
     await s.setJSON("rounds/" + r.id, r);
     await discardClosedDrafts(s, r);
-    return json({ ok: true, round: roundView(r) });
+    // Music League points ride along only when the host included votes.csv.
+    // A save that doesn't mention them keeps what's stored. Reopening the round drops them,
+    // so an unrevealed round can't be sitting on vote totals that name who liked whose song.
+    let mlSongs = null;
+    if (r.status !== "revealed") {
+      await s.delete("ml/" + r.id);
+    } else if ("mlExport" in body) {
+      if (body.mlExport) {
+        const built = mlFromExport(r, body.mlExport);
+        if (built.matched > 0) {
+          await s.setJSON("ml/" + r.id, built.ml);
+          mlSongs = built.matched;
+        } else mlSongs = 0;
+      } else {
+        await s.delete("ml/" + r.id);
+        mlSongs = 0;
+      }
+    }
+    return json({ ok: true, round: roundView(r), ...(mlSongs === null ? {} : { mlSongs }) });
   }
   // Set or move a round's guessing deadline, or close/reopen guessing by hand, without resending the round.
   // Body: {code, roundId | playlist, guessDeadline?: ISO | "YYYY-MM-DDTHH:mm" (Pacific) | ms | null, closed?: bool}
@@ -389,6 +416,7 @@ async function handle(req, context) {
   if (route === "host/delete" && req.method === "POST") {
     const id = String(body.id || "");
     await s.delete("rounds/" + id);
+    await s.delete("ml/" + id);
     const { blobs } = await s.list({ prefix: `guesses/${id}/` });
     const drafts = await s.list({ prefix: `drafts/${id}/` });
     await Promise.all([...blobs, ...drafts.blobs].map(b => s.delete(b.key)));
