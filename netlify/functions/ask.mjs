@@ -124,7 +124,7 @@ export async function handleAsk({ s, body, ownsName, enc, listJSON, json, fail, 
     }
     return json({
       configured: true,
-      reply: reply.slice(0, 1200),
+      reply: reply.slice(0, 2000),
       remaining: Math.max(0, limit - taken),
       limit,
       tone,
