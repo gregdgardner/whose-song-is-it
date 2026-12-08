@@ -72,6 +72,11 @@ export function seasonForAsk({ rounds, guesses, notes, ml, asker, now = Date.now
   lines.push(`The player asking is ${oneLine(asker, 80) || "unknown"}.`);
   lines.push("Only REVEALED rounds include songs, submitters, Music League votes, guesses, notes, and scores.");
 
+  const done = sorted.filter(r => r && r.status === "revealed" && r.answers && typeof r.answers === "object");
+  if (done.length) {
+    lines.push(`SEASON: ${done.length} revealed round${done.length === 1 ? "" : "s"}, in order: ${done.map((r, i) => `${i + 1}. ${oneLine(r.title, 80)} (${(r.songs || []).length} songs)`).join("; ")}.`);
+  }
+
   for (const round of sorted) {
     const revealed = round && round.status === "revealed" && round.answers && typeof round.answers === "object";
     if (!revealed) {
@@ -110,6 +115,27 @@ export function seasonForAsk({ rounds, guesses, notes, ml, asker, now = Date.now
         lines.push(guessLine(round, player, picks, roundNotes[player]));
       }
     }
+  }
+
+  // Precomputed Music League rollups (revealed rounds only) so the model never has to add up the season itself.
+  const mlTotals = new Map(), tops = [];
+  for (const round of done) {
+    const roundMl = ml?.[round.id];
+    if (!roundMl) continue;
+    const rows = [];
+    for (const song of round.songs || []) {
+      const e = roundMl[song.id], who = round.answers[song.id];
+      if (!e || !Number.isFinite(Number(e.points)) || !who) continue;
+      rows.push({ song, who, points: Number(e.points) });
+      const t = mlTotals.get(who) || { points: 0, songs: 0 }; t.points += Number(e.points); t.songs++; mlTotals.set(who, t);
+    }
+    rows.sort((a, b) => b.points - a.points);
+    if (rows.length) tops.push(`${oneLine(round.title, 80)}: ` + rows.slice(0, 3).map(r => `${oneLine(r.song.title, 80)} (${oneLine(r.who, 60)}, ${r.points})`).join("; ") + ` | lowest: ${oneLine(rows.at(-1).song.title, 80)} (${oneLine(rows.at(-1).who, 60)}, ${rows.at(-1).points})`);
+  }
+  if (tops.length) {
+    lines.push("", "MUSIC LEAGUE TOP 3 SONGS PER ROUND (already computed, all revealed rounds):", ...tops);
+    lines.push("", "MUSIC LEAGUE POINTS RECEIVED BY SUBMITTER, WHOLE SEASON (already computed):");
+    [...mlTotals].sort((a, b) => b[1].points - a[1].points).forEach(([p, v], i) => lines.push(`${i + 1}. ${oneLine(p, 80)} — ${v.points} pts over ${v.songs} songs`));
   }
 
   const board = [...totals.values()].sort((a, b) => b.points - a.points || b.correct - a.correct || a.player.localeCompare(b.player));

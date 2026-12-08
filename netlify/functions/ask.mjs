@@ -8,7 +8,7 @@ import { seasonForAsk } from "./season-for-ask.mjs";
 // Same token price as grok-4.3. Override with XAI_MODEL.
 export const DEFAULT_MODEL = "grok-4.20-0309-non-reasoning";
 const XAI_URL = "https://api.x.ai/v1/chat/completions";
-const MAX_OUTPUT_TOKENS = 220;
+const MAX_OUTPUT_TOKENS = 600;
 const TZ = "America/Los_Angeles";
 
 export function askKey() {

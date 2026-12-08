@@ -193,7 +193,7 @@ describe("ask bot", { concurrency: 1 }, () => {
     assert.equal(calls[0].url, "https://api.x.ai/v1/chat/completions");
     assert.equal(calls[0].auth, "Bearer test-key-do-not-leak");
     assert.equal(calls[0].body.model, "grok-test-model");
-    assert.equal(calls[0].body.max_tokens, 220);
+    assert.equal(calls[0].body.max_tokens, 600);
     assert.equal(calls.some(c => String(c.url).includes("example.test")), false);
 
     const system = calls[0].body.messages[0].content;
