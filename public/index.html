@@ -168,6 +168,7 @@ footer.note{max-width:760px;margin:8px auto 0;text-align:center;color:var(--mute
   <main id="view-ask" hidden></main>
   <main id="view-host" hidden></main>
 </div>
+<div class="wrap" style="padding-top:0"><div class="card" id="notify-card" hidden></div></div>
 <footer class="note">An unofficial fan-made companion game. Not affiliated with Music League.</footer>
 <div class="toast" id="toast" hidden></div>
 
@@ -1267,6 +1268,93 @@ async function askSend(){
   const log = $("#ask-log");
   if (log) log.scrollTop = log.scrollHeight;
 }
+
+/* ---------- notifications (opt-in web push) + offline app shell ---------- */
+let swReg = null, pushState = "loading", pushBusy = false, pushMsg = "";
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const isStandalone = () => navigator.standalone === true || (window.matchMedia && matchMedia("(display-mode: standalone)").matches);
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+function b64ToBytes(s){
+  const pad = "=".repeat((4 - s.length % 4) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+async function refreshPushState(){
+  if (isIOS() && !isStandalone()) pushState = "ios-install";
+  else if (!pushSupported()) pushState = "unsupported";
+  else if (Notification.permission === "denied") pushState = "denied";
+  else {
+    try {
+      swReg = swReg || await navigator.serviceWorker.getRegistration("/");
+      const sub = swReg && await swReg.pushManager.getSubscription();
+      pushState = sub ? "on" : "off";
+    } catch { pushState = "off"; }
+  }
+  paintNotify();
+}
+function paintNotify(){
+  const el = $("#notify-card");
+  if (!el) return;
+  if (pushState === "loading"){ el.hidden = true; return; }
+  el.hidden = false;
+  const head = `<h2 style="margin:0 0 4px;font-size:17px">Notifications</h2>`;
+  const msg = pushMsg ? `<p class="muted" style="margin:6px 0 0">${esc(pushMsg)}</p>` : "";
+  let body;
+  if (pushState === "ios-install"){
+    body = `<p style="margin:0">Want a heads-up when guessing opens or results are in? On iPhone and iPad, first add this site to your Home Screen: tap <strong>Share</strong>, then <strong>Add to Home Screen</strong>. Then open Whose Song Is It from that new icon and turn notifications on here.</p>`;
+  } else if (pushState === "unsupported"){
+    body = `<p class="muted" style="margin:0">This browser can't show notifications. On iPhone, add the site to your Home Screen first (Share, then Add to Home Screen) and open it from the icon.</p>`;
+  } else if (pushState === "denied"){
+    body = `<p class="muted" style="margin:0">Notifications are blocked for this site. Allow them in your browser or phone settings, then come back.</p>`;
+  } else if (pushState === "on"){
+    body = `<p style="margin:0 0 8px">You'll get a notification when guessing opens and when a round is revealed.</p><button class="btn" type="button" id="push-off" ${pushBusy?"disabled":""}>Turn off notifications</button>`;
+  } else {
+    body = `<p style="margin:0 0 8px">Get a notification when guessing opens and when a round is revealed.</p><button class="btn primary" type="button" id="push-on" ${pushBusy?"disabled":""}>Enable notifications</button>`;
+  }
+  el.innerHTML = head + body + msg;
+}
+async function enablePush(){
+  pushBusy = true; pushMsg = ""; paintNotify();
+  try {
+    // Permission is only asked here, in response to the tap.
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted"){ pushMsg = perm === "denied" ? "" : "Notifications weren't allowed."; await refreshPushState(); return; }
+    swReg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    await navigator.serviceWorker.ready;
+    const key = await api("push/key");
+    if (!key.configured || !key.publicKey){ pushMsg = "Notifications aren't set up for this league yet."; return; }
+    let sub = await swReg.pushManager.getSubscription();
+    if (!sub) sub = await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key.publicKey) });
+    await api("push/subscribe", { subscription: sub.toJSON(), player: myPlayer || undefined, token });
+    pushState = "on"; pushMsg = "Notifications are on.";
+  } catch (err) {
+    pushMsg = "Couldn't turn on notifications: " + (err && err.message || err);
+  } finally { pushBusy = false; paintNotify(); if (pushState !== "on") refreshPushState(); }
+}
+async function disablePush(){
+  pushBusy = true; pushMsg = ""; paintNotify();
+  try {
+    swReg = swReg || await navigator.serviceWorker.getRegistration("/");
+    const sub = swReg && await swReg.pushManager.getSubscription();
+    if (sub){
+      await api("push/unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
+      await sub.unsubscribe().catch(() => {});
+    }
+    pushState = "off"; pushMsg = "Notifications are off.";
+  } catch (err) {
+    pushMsg = "Couldn't turn off notifications: " + (err && err.message || err);
+  } finally { pushBusy = false; paintNotify(); }
+}
+document.addEventListener("click", e => {
+  if (e.target && e.target.id === "push-on") enablePush();
+  if (e.target && e.target.id === "push-off") disablePush();
+});
+if ("serviceWorker" in navigator){
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).then(r => { swReg = r; }).catch(() => {});
+  });
+}
+refreshPushState();
 
 /* ---------- boot ---------- */
 (function initView(){

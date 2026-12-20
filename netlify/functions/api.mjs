@@ -4,6 +4,7 @@ import seed from "./seed.mjs";
 import imports from "./imports.mjs";
 import { handleAsk } from "./ask.mjs";
 import { mlFromExport } from "./ml-votes.mjs";
+import { cleanSubscription, pushMessages, pushTransition, sendPush, subKey, vapidConfig } from "./push.mjs";
 
 // Keys in the "game" store:
 //   rounds/<roundId>                 round (answers only present once revealed)
@@ -15,6 +16,7 @@ import { mlFromExport } from "./ml-votes.mjs";
 //   meta/host                        hash of the host code
 //   meta/seeded                      set once the bundled seed has been loaded
 //   meta/imported/<roundId>          set once a round from imports.mjs has been added (so deleting it sticks)
+//   push/<hash of endpoint>          one opted-in browser's push subscription (see push.mjs)
 
 // Tests swap this for an in-memory store. The live site always uses Netlify Blobs.
 let storeImpl = () => getStore({ name: "game", consistency: "strong" });
@@ -352,6 +354,25 @@ async function handle(req, context) {
     return handleAsk({ s, body, ownsName, enc, listJSON, json, fail, fetchImpl: globalThis.fetch });
   }
 
+  // Web push: the public VAPID key, and opting a browser in or out. Each site keeps its own subscriptions.
+  if (route === "push/key" && req.method === "POST") {
+    const cfg = vapidConfig();
+    return json({ configured: !!cfg, publicKey: cfg ? cfg.publicKey : null });
+  }
+  if (route === "push/subscribe" && req.method === "POST") {
+    if (!vapidConfig()) return fail("Notifications aren't set up for this league yet.", 503);
+    const sub = cleanSubscription(body.subscription);
+    if (!sub) return fail("That notification subscription isn't valid.");
+    const player = body.player && (await ownsName(s, String(body.player), body.token)) ? String(body.player) : null;
+    await s.setJSON(subKey(sub.endpoint), { ...sub, player, at: Date.now() });
+    return json({ ok: true });
+  }
+  if (route === "push/unsubscribe" && req.method === "POST") {
+    const endpoint = String(body.endpoint || "");
+    if (endpoint) await s.delete(subKey(endpoint));
+    return json({ ok: true });
+  }
+
   // Host: the first code entered becomes the host code.
   if (route === "host/login" && req.method === "POST") {
     const code = String(body.code || "");
@@ -393,7 +414,14 @@ async function handle(req, context) {
         mlSongs = 0;
       }
     }
-    return json({ ok: true, round: roundView(r), ...(mlSongs === null ? {} : { mlSongs }) });
+    // Notify opted-in players when guessing opens or a round is revealed, once per transition.
+    // A push failure never fails the host's save.
+    let push = null;
+    try {
+      const kind = pushTransition(prev, r);
+      if (kind) push = { kind, ...(await sendPush(s, pushMessages(kind, r))) };
+    } catch (e) { console.error("push failed", e && e.message); }
+    return json({ ok: true, round: roundView(r), ...(mlSongs === null ? {} : { mlSongs }), ...(push ? { push } : {}) });
   }
   // Set or move a round's guessing deadline, or close/reopen guessing by hand, without resending the round.
   // Body: {code, roundId | playlist, guessDeadline?: ISO | "YYYY-MM-DDTHH:mm" (Pacific) | ms | null, closed?: bool}
@@ -434,6 +462,11 @@ async function handle(req, context) {
     const out = playlistFromEmbed(await res.text());
     if (!out.songs.length) return fail("Couldn't read the songs from that playlist. Load submissions.csv instead.", 502);
     return json({ ok: true, ...out });
+  }
+  // Host-only test notification to every subscribed device on this site. Changes no round.
+  if (route === "host/push-test" && req.method === "POST") {
+    const result = await sendPush(s, pushMessages("test"));
+    return json({ ok: true, ...result });
   }
   if (route === "host/release" && req.method === "POST") {
     await s.delete("claims/" + enc(body.player));
